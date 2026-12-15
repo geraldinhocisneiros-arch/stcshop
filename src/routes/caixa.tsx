@@ -10,6 +10,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -52,6 +53,8 @@ function CaixaPage() {
   const [discountMode, setDiscountMode] = useState<"valor" | "pct">("valor");
   const [customer, setCustomer] = useState<CustomerWithBalance | null>(null);
   const [payments, setPayments] = useState<PaymentLine[]>([]);
+  const [payDebt, setPayDebt] = useState(false);
+  const [debtInput, setDebtInput] = useState("");
   const [cashReceived, setCashReceived] = useState("");
   const [orderRef, setOrderRef] = useState<StringingOrder | null>(null);
   const [busy, setBusy] = useState(false);
@@ -120,8 +123,12 @@ function CaixaPage() {
     Math.min(subtotal, Math.max(0, discountMode === "pct" ? (subtotal * discountRaw) / 100 : discountRaw)),
   );
   const total = round2(subtotal - discount);
+  // dívida paga junto com a compra (só quando o cliente deve)
+  const owed = customer && customer.balance > 0 ? round2(customer.balance) : 0;
+  const debt = payDebt && owed > 0 ? round2(Math.min(owed, Math.max(0, parseDecimal(debtInput)))) : 0;
+  const toCharge = round2(total + debt);
   const paid = round2(payments.reduce((s, p) => s + p.amount, 0));
-  const remaining = round2(total - paid);
+  const remaining = round2(toCharge - paid);
   const cashLine = payments.find((p) => p.method === "dinheiro");
   const change = cashLine ? round2(parseDecimal(cashReceived) - cashLine.amount) : 0;
 
@@ -170,6 +177,8 @@ function CaixaPage() {
     setPayments([]);
     setDiscountInput("");
     setCustomer(null);
+    setPayDebt(false);
+    setDebtInput("");
     setCashReceived("");
     setOrderRef(null);
     if (ordem) navigate({ to: "/caixa", search: { ordem: undefined } });
@@ -182,6 +191,8 @@ function CaixaPage() {
     if (payments.some((p) => p.method === "conta") && !customer) return toast.error("Escolha o cliente para lançar na conta");
     if (payments.some((p) => p.method === "secretaria") && !customer)
       return toast.error("Escolha o cliente para a secretaria saber quem cobrar");
+    if (payDebt && debt <= 0) return toast.error("Informe quanto da dívida o cliente vai pagar");
+    if (debt > 0 && payments.some((p) => p.method === "conta")) return toast.error("Não dá para pagar a dívida lançando na conta");
     setBusy(true);
     const { data, error } = await supabase.rpc("shop_finalize_sale", {
       p_items: cart.map((i) => ({ product_id: i.product.id, qty: i.qty, unit_price: i.unit_price })),
@@ -191,14 +202,17 @@ function CaixaPage() {
       p_notes: null,
       p_stringing_order_id: orderRef?.id ?? null,
       p_customer_id: customer?.id ?? null,
+      p_debt_payment: debt,
     });
     setBusy(false);
     if (error) return toast.error(error.message);
-    const r = data as { number: number; total: number };
+    const r = data as { number: number; total: number; debt_paid?: number };
     const onAccount = payments.find((p) => p.method === "conta")?.amount ?? 0;
     const atDesk = payments.find((p) => p.method === "secretaria")?.amount ?? 0;
     toast.success(
-      `Venda nº ${r.number} registrada — ${fmtBRL(r.total)}${change > 0 ? ` · troco ${fmtBRL(change)}` : ""}${
+      `Venda nº ${r.number} registrada — ${fmtBRL(r.total)}${
+        Number(r.debt_paid) > 0 ? ` + ${fmtBRL(Number(r.debt_paid))} de dívida de ${customer?.name} (lançado no extrato)` : ""
+      }${change > 0 ? ` · troco ${fmtBRL(change)}` : ""}${
         onAccount > 0 ? ` · ${fmtBRL(onAccount)} na conta de ${customer?.name}` : ""
       }${atDesk > 0 ? ` · ${fmtBRL(atDesk)} para a secretaria cobrar de ${customer?.name}` : ""}`,
     );
@@ -372,7 +386,10 @@ function CaixaPage() {
                   value={customer}
                   onChange={(c) => {
                     setCustomer(c);
+                    setPayDebt(false);
+                    setDebtInput("");
                     if (!c) setPayments((ps) => ps.filter((p) => p.method !== "conta" && p.method !== "secretaria"));
+                    else if (payDebt) setPayments([]);
                   }}
                 />
                 {customer && (
@@ -386,6 +403,37 @@ function CaixaPage() {
                     )}
                     {customer.credit_limit != null && ` · limite ${fmtBRL(customer.credit_limit)}`}
                   </p>
+                )}
+                {owed > 0 && (
+                  <div className="space-y-2 rounded-md border border-destructive/30 p-2">
+                    <label className="flex cursor-pointer items-center gap-2 text-sm">
+                      <Checkbox
+                        checked={payDebt}
+                        onCheckedChange={(v) => {
+                          setPayDebt(v === true);
+                          setDebtInput(v === true ? owed.toFixed(2).replace(".", ",") : "");
+                          setPayments([]);
+                        }}
+                      />
+                      Pagar a dívida junto com esta compra
+                    </label>
+                    {payDebt && (
+                      <div className="flex items-center gap-2">
+                        <Label className="w-32 text-xs">Quanto da dívida</Label>
+                        <Input
+                          className="h-8 text-right"
+                          value={debtInput}
+                          onChange={(e) => {
+                            setDebtInput(e.target.value);
+                            setPayments([]);
+                          }}
+                        />
+                      </div>
+                    )}
+                    {payDebt && parseDecimal(debtInput) > owed + 0.009 && (
+                      <p className="text-xs text-destructive">Ele deve só {fmtBRL(owed)} — vai receber {fmtBRL(owed)}.</p>
+                    )}
+                  </div>
                 )}
               </div>
               <div className="space-y-1">
@@ -414,10 +462,21 @@ function CaixaPage() {
               <div className="space-y-1 rounded-md bg-muted p-3 text-sm">
                 <Row label="Subtotal" value={fmtBRL(subtotal)} />
                 {discount > 0 && <Row label="Desconto" value={`− ${fmtBRL(discount)}`} />}
-                <div className="flex justify-between pt-1 text-xl font-bold">
-                  <span>Total</span>
-                  <span className="tabular-nums">{fmtBRL(total)}</span>
-                </div>
+                {debt > 0 ? (
+                  <>
+                    <Row label="Compra" value={fmtBRL(total)} />
+                    <Row label="Dívida anterior" value={`+ ${fmtBRL(debt)}`} />
+                    <div className="flex justify-between pt-1 text-xl font-bold">
+                      <span>Cobrar</span>
+                      <span className="tabular-nums">{fmtBRL(toCharge)}</span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex justify-between pt-1 text-xl font-bold">
+                    <span>Total</span>
+                    <span className="tabular-nums">{fmtBRL(total)}</span>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-2">
@@ -428,7 +487,7 @@ function CaixaPage() {
                       key={m.code}
                       variant="outline"
                       className={m.code === "conta" ? "col-span-2" : undefined}
-                      disabled={remaining <= 0 || cart.length === 0 || (needsCustomer && !customer)}
+                      disabled={remaining <= 0 || cart.length === 0 || (needsCustomer && !customer) || (m.code === "conta" && debt > 0)}
                       title={
                         needsCustomer && !customer
                           ? "Escolha o cliente primeiro"
@@ -491,7 +550,7 @@ function CaixaPage() {
                   Limpar
                 </Button>
                 <Button className="flex-1" size="lg" onClick={finalize} disabled={busy || cart.length === 0 || Math.abs(remaining) > 0.009}>
-                  {busy ? "Registrando…" : "Finalizar venda"}
+                  {busy ? "Registrando…" : debt > 0 ? "Finalizar venda + receber dívida" : "Finalizar venda"}
                 </Button>
               </div>
             </CardContent>
