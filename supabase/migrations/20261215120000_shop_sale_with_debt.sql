@@ -5,11 +5,15 @@
 -- Uma só operação: a venda fica com R$ 40 (o faturamento do dia não infla) e
 -- os R$ 160 viram "pagamento" no extrato do cliente, no mesmo caixa e na mesma
 -- forma de pagamento — então o fechamento confere R$ 200 no crédito.
--- Se a venda for cancelada depois, o pagamento da dívida continua valendo
--- (o dinheiro da dívida foi recebido); o cancelamento só desfaz a compra.
+-- Se a venda for cancelada ou editada, o pagamento da dívida continua valendo;
+-- para desfazê-lo, estorne o pagamento no extrato do cliente (caixa aberto).
+--
+-- Base: a venda da migration 20261106120000 (preço livre + preço de tabela),
+-- só com o parâmetro novo p_debt_payment. Pode rodar mais de uma vez.
 -- =====================================================================
 
 drop function if exists public.shop_finalize_sale(jsonb, jsonb, numeric, text, text, uuid, uuid);
+drop function if exists public.shop_finalize_sale(jsonb, jsonb, numeric, text, text, uuid, uuid, numeric);
 create or replace function public.shop_finalize_sale(
   p_items jsonb, p_payments jsonb, p_discount numeric default 0,
   p_customer_name text default null, p_notes text default null,
@@ -25,7 +29,7 @@ declare
   v_item jsonb; v_pay jsonb; v_prod shop_products;
   v_qty numeric; v_price numeric; v_line numeric; v_line_disc numeric; v_disc_left numeric;
   v_fee_pct numeric; v_count int; v_i int := 0;
-  v_is_admin boolean := public.shop_is_admin(); v_max_disc numeric; v_expected numeric;
+  v_is_admin boolean := public.shop_is_admin(); v_max_disc numeric; v_list numeric;
   v_order shop_stringing_orders;
   v_customer shop_customers; v_on_account numeric := 0; v_balance numeric;
   v_debt numeric := round(coalesce(p_debt_payment, 0), 2); v_debt_left numeric; v_amt numeric; v_part numeric;
@@ -82,9 +86,11 @@ begin
   if v_debt > 0 then
     if v_customer.id is null then raise exception 'Escolha o cliente para receber a dívida'; end if;
     if v_on_account > 0 then raise exception 'Não dá para pagar a dívida e lançar na conta na mesma venda'; end if;
+    -- trava o cliente: dois recebimentos ao mesmo tempo não passam do saldo
+    perform 1 from shop_customers where id = v_customer.id for update;
     select coalesce(balance, 0) into v_balance from shop_customer_balances where customer_id = v_customer.id;
     if v_debt > coalesce(v_balance, 0) + 0.009 then
-      raise exception '% deve só %; não dá para receber % de dívida', v_customer.name, coalesce(v_balance, 0), v_debt;
+      raise exception 'Valor maior que a dívida: % deve %', v_customer.name, to_char(greatest(coalesce(v_balance, 0), 0), 'FM999G999G990D00');
     end if;
   end if;
 
@@ -113,16 +119,11 @@ begin
     v_qty := (v_item->>'qty')::numeric;
     v_price := (v_item->>'unit_price')::numeric;
     if v_qty <= 0 then raise exception 'Quantidade inválida para %', v_prod.name; end if;
-    -- vendedor vende pelo preço cadastrado (ou promoção vigente / valor da ordem de encordoamento)
-    if not v_is_admin then
-      v_expected := case
-        when v_order.id is not null and v_prod.id = v_order.service_product_id and v_order.price is not null then v_order.price
-        when v_prod.promo_price is not null and v_prod.promo_until >= (now() at time zone 'America/Recife')::date then v_prod.promo_price
-        else v_prod.sale_price end;
-      if abs(v_price - v_expected) > 0.009 then
-        raise exception 'Preço de "%" diferente do cadastrado. Só o administrador altera preço.', v_prod.name;
-      end if;
-    end if;
+    if v_price is null or v_price < 0 then raise exception 'Preço inválido para %', v_prod.name; end if;
+    v_list := case
+      when v_order.id is not null and v_prod.id = v_order.service_product_id and v_order.price is not null then v_order.price
+      when v_prod.promo_price is not null and v_prod.promo_until >= (now() at time zone 'America/Recife')::date then v_prod.promo_price
+      else v_prod.sale_price end;
     v_line := round(v_qty * v_price, 2);
     -- rateia o desconto proporcionalmente; a última linha leva o resto
     if v_i = v_count then v_line_disc := v_disc_left;
@@ -130,8 +131,8 @@ begin
     else v_line_disc := 0; end if;
     v_disc_left := v_disc_left - v_line_disc;
 
-    insert into shop_sale_items (sale_id, product_id, description, qty, unit_price, discount, total, unit_cost)
-    values (v_sale, v_prod.id, v_prod.name, v_qty, v_price, v_line_disc, v_line - v_line_disc, v_prod.cost_price);
+    insert into shop_sale_items (sale_id, product_id, description, qty, unit_price, discount, total, unit_cost, list_price)
+    values (v_sale, v_prod.id, v_prod.name, v_qty, v_price, v_line_disc, v_line - v_line_disc, v_prod.cost_price, v_list);
     v_cost_total := v_cost_total + round(v_qty * v_prod.cost_price, 2);
 
     if v_prod.kind = 'produto' then
